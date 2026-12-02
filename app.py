@@ -21,8 +21,13 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
 try:  # package run (repo root): uvicorn kyc_harness.app:app
+    from . import extract as extractor
+    from . import signatures, store
     from .providers import HOSTED_FLOW, PROVIDERS
 except ImportError:  # standalone repo (Dokploy): uvicorn app:app
+    import extract as extractor
+    import signatures
+    import store
     from providers import HOSTED_FLOW, PROVIDERS
 
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
@@ -35,7 +40,6 @@ _auth_configured = bool(os.environ.get("HARNESS_USER") and os.environ.get("HARNE
 # configured everything is open anyway, so keep /docs for convenience in that mode.
 app = FastAPI(title="KYC sandbox harness", docs_url=None if _auth_configured else "/docs", redoc_url=None)
 security = HTTPBasic(auto_error=False)
-EVENTS: list[dict] = []
 STATIC = Path(__file__).parent / "static"
 
 
@@ -51,8 +55,8 @@ def auth(creds: HTTPBasicCredentials | None = Depends(security)) -> None:
 
 
 def log_event(event: dict) -> None:
-    EVENTS.append(event)
-    del EVENTS[:-MAX_EVENTS]  # in-memory ring: keep only the most recent events
+    """Persist to SQLite (survives restarts); retention is bounded in store.KEEP."""
+    store.add_event(**event)
 
 
 @app.get("/health")
@@ -136,14 +140,21 @@ async def webhook(provider: str, request: Request) -> dict:
     raw = await request.body()
     if len(raw) > MAX_WEBHOOK_BYTES:
         raw = raw[:MAX_WEBHOOK_BYTES]
+    # Signature over the body as received (before any parsing). Bad signature = rejected and
+    # NOT logged, so a forged POST cannot pollute the event list.
+    accepted, mode, detail = signatures.verify(provider, dict(request.headers), raw)
+    if not accepted:
+        raise HTTPException(401, f"webhook signature rejected: {detail}")
     try:
         payload = json.loads(raw or b"{}")
     except json.JSONDecodeError:
         payload = {"raw_b64": base64.b64encode(raw).decode()[:2000]}
-    log_event({"at": time.time(), "provider": provider, "webhook": payload})
-    return {"received": True}
+    extracted = extractor.extract(provider, payload)
+    log_event({"at": time.time(), "provider": provider, "step": "webhook", "webhook": payload,
+               "extracted": extracted or None, "signature": mode})
+    return {"received": True, "signature": mode}
 
 
 @app.get("/api/events")
 def events(_: None = Depends(auth)) -> dict:
-    return {"events": EVENTS[-MAX_EVENTS:]}
+    return {"events": store.list_events(MAX_EVENTS)}

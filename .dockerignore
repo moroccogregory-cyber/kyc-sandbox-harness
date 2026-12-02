@@ -7,3 +7,6 @@ __pycache__/
 .DS_Store
 HANDOFF_PROMPT.md
 README.md
+data/
+.venv312/
+.gate/

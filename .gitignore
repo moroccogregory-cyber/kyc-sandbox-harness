@@ -4,3 +4,7 @@ __pycache__/
 .venv/
 HANDOFF_PROMPT.md
 .DS_Store
+
+data/
+.venv312/
+.gate/

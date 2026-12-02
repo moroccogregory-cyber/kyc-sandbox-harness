@@ -41,8 +41,9 @@ Uploads are capped at 15 MB.
 `date_of_birth`. Returns the vendor's hosted-flow entry point:
 
 - **Onfido**: creates an applicant, then an SDK token (`ONFIDO_REFERRER` must match where the
-  Web SDK is mounted). The UI shows the `sdk_token` to feed Onfido's Web SDK — that is what runs
-  the sandbox selfie/liveness capture.
+  Web SDK is mounted). The page **mounts Onfido's own Web SDK** against that token
+  (`import('https://sdk.onfido.com/v14/Onfido.js')` → `Onfido.init({token, containerId})`), so the
+  vendor's real capture/liveness screens run in-page; the token is also printed for manual use.
 - **Persona**: creates a sandbox Inquiry from `PERSONA_TEMPLATE_ID` and returns its hosted-flow
   URL (`https://inquiry.withpersona.com/verify?inquiry-id=…`) — the create-inquiry response
   itself carries no URL, the harness builds the canonical one.
@@ -53,8 +54,14 @@ Uploads are capped at 15 MB.
   flow can be exercised end to end without any vendor keys.
 
 Every call — document upload, hosted-flow start, and incoming webhooks at `/webhook/{provider}` —
-is appended to an in-memory ring of the last 50 events; `GET /api/events` returns them, and the
-page lists them live under "Latest events".
+is written to the event log (`GET /api/events`, last 50 shown, 500 retained) and listed live under
+"Latest events". Events are stored in SQLite (`EVENTS_DB`, default `data/events.db`) so they
+survive a restart; the file is git- and docker-ignored. To keep them across a redeploy, mount a
+volume and point `EVENTS_DB` at it (e.g. `/data/events.db`).
+
+Webhook payloads are additionally mined for the decision and the identity fields the vendor
+actually read (`first_name`, `document_number`, `date_of_birth`, MRZ lines, …). Those are shown
+per event as `vendor-extracted:` — deliberately the vendor's data, not an echo of what we posted.
 
 ## Deploy on Dokploy (your server)
 
@@ -66,6 +73,8 @@ page lists them live under "Latest events".
    `ONFIDO_REFERRER` to the public domain (wildcard allowed), `PERSONA_TEMPLATE_ID` to a sandbox
    inquiry template, `VERIFF_CALLBACK` to `https://<public-domain>/webhook/veriff`.
 4. Domain: point e.g. `kyc.bestelappje.com` at it, enable HTTPS (Let's Encrypt in Dokploy).
+   For signature enforcement also set `ONFIDO_WEBHOOK_TOKEN`, `PERSONA_WEBHOOK_SECRET` and
+   `MOCK_WEBHOOK_SECRET` (Veriff already reuses `VERIFF_SHARED_SECRET`).
 5. Deploy. Health check path: `/health` (intentionally unauthenticated, for the platform probe).
 
 ## Security notes
@@ -76,7 +85,14 @@ page lists them live under "Latest events".
   calling a production endpoint.
 - Basic auth protects `/`, the API routes and `/api/events`; `/health` stays open for the Dokploy
   probe. `/docs` is only enabled when no auth is configured.
-- `/webhook/{provider}` is open by design — vendor servers can't answer our basic auth — but the
-  provider segment is strictly validated and payloads are size-capped; the UI renders every event
+- `/webhook/{provider}` stays outside basic auth (vendor servers can't answer it) — so it is
+  **signature-checked** instead: HMAC-SHA256 of the raw body (`X-Signature`) with
+  `ONFIDO_WEBHOOK_TOKEN` / `VERIFF_SHARED_SECRET` / `MOCK_WEBHOOK_SECRET`, or Persona's
+  `Persona-Signature: t=…,v1=…` over `<t>.<body>` with `PERSONA_WEBHOOK_SECRET` (5-minute skew
+  window). A bad, missing or stale signature is a **401 and is not logged**, so a forged POST
+  cannot pollute the event list. With no secret set the payload is accepted and tagged
+  `unconfigured`; `WEBHOOK_REQUIRE_SIGNATURE=1` makes that fail closed. Sign a test request with
+  `python scripts/sign_webhook.py veriff @payload.json --curl https://host/webhook/veriff`.
+- Provider segments are strictly validated and payloads size-capped; the UI renders every event
   field as text (no HTML injection from webhook contents).
-- The only persistent state is the last 50 events in memory (resets on restart); no database.
+- Persistent state is the event log only (SQLite); no external database.

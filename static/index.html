@@ -20,6 +20,10 @@
   .events { max-height: 360px; overflow: auto; }
   .event { border-bottom: 1px solid #e5e5ea; padding: 10px 0; font-size: 12px; }
   .event:last-child { border-bottom: 0; }
+  .badge.warn { background: #fff3cd; }
+  .badge.ok { background: #d1f2d9; }
+  .badge.bad { background: #ffd7d5; }
+  #onfido-mount { margin-top: 14px; }
   .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; background: #e5e5ea; margin-right: 6px; }
 </style>
 </head>
@@ -63,6 +67,7 @@
     <button type="submit" class="secondary">Start verification</button>
   </form>
   <div id="hosted_result"></div>
+  <div id="onfido-mount"></div>
   <pre id="hf_out" hidden></pre>
 </div>
 
@@ -122,9 +127,41 @@ document.getElementById('hf').addEventListener('submit', async (e) => {
     code.style.wordBreak = 'break-all';
     code.textContent = token;
     hostedResult.append(note, code);
+    mountOnfido(token);
   }
   loadEvents();
 });
+
+// Onfido: actually mount the vendor's Web SDK so its own capture/liveness screens run,
+// instead of only printing the token. The SDK is an ES module on Onfido's CDN.
+let onfidoHandle = null;
+async function mountOnfido(token) {
+  const mount = document.getElementById('onfido-mount');
+  mount.innerHTML = '';
+  const note = document.createElement('div');
+  note.className = 'note';
+  mount.appendChild(note);
+  try {
+    note.textContent = 'mounting Onfido Web SDK…';
+    const mod = await import('https://sdk.onfido.com/v14/Onfido.js');
+    if (onfidoHandle) { try { onfidoHandle.tearDown(); } catch (_) {} }
+    onfidoHandle = mod.Onfido.init({
+      token,
+      containerId: 'onfido-mount',
+      onComplete: (data) => {
+        note.textContent = 'capture complete — Onfido returns the result to the webhook once it processes.';
+        const pre = document.createElement('pre');
+        pre.textContent = JSON.stringify(data, null, 2);
+        mount.appendChild(pre);
+        loadEvents();
+      },
+      onError: (err) => { note.textContent = 'SDK error: ' + (err && (err.message || err.type || JSON.stringify(err))); },
+      onUserExit: () => { note.textContent = 'user exited the capture flow.'; },
+    });
+  } catch (e) {
+    note.textContent = 'SDK failed to load: ' + e;
+  }
+}
 
 async function loadEvents() {
   const d = await (await fetch('/api/events')).json();
@@ -141,11 +178,23 @@ async function loadEvents() {
     const when = new Date(ev.at * 1000).toLocaleTimeString();
     const status = (ev.result && (ev.result.status || ev.result.flow)) || (ev.webhook ? 'webhook' : '');
     div.append(badge, who, document.createTextNode(' · ' + when + (status ? ' · ' + status : '')));
+    if (ev.signature) {
+      const sig = document.createElement('span');
+      sig.className = 'badge ' + (ev.signature === 'verified' ? 'ok' : ev.signature === 'invalid' ? 'bad' : 'warn');
+      sig.textContent = ev.signature === 'verified' ? 'signed ✓' : ev.signature === 'invalid' ? 'signature rejected' : 'unsigned';
+      div.appendChild(sig);
+    }
     const fields = ev.result && ev.result.fields ? JSON.stringify(ev.result.fields) : '';
     if (fields) {
       const note = document.createElement('div');
       note.className = 'note';
       note.textContent = fields;
+      div.appendChild(note);
+    }
+    if (ev.extracted) {
+      const note = document.createElement('div');
+      note.className = 'note';
+      note.textContent = 'vendor-extracted: ' + JSON.stringify(ev.extracted);
       div.appendChild(note);
     }
     el.appendChild(div);
